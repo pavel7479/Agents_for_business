@@ -9,3 +9,14 @@ __pycache__/
 .idea/
 .vscode/
 logs/
+# Local data
+data/
+
+# Diagnostic scripts
+/check_*.py
+
+# Test materials
+/test_document.txt
+/test_meeting.txt
+/test_meeting.wav
+/audio.mp3

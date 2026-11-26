@@ -14,6 +14,10 @@ class TodoistApp {
 
         this.previousTasks = null;
         this.notifications = [];
+        this.selectedMaterials = {document: null, meeting: null};
+        this.materialRequests = {document: 0, meeting: 0};
+        this.proposedRequestId = 0;
+        this.proposedLoaded = false;
 
         this.priorityLabels = {
             1: "P4 · Обычный",
@@ -48,15 +52,16 @@ class TodoistApp {
         };
 
         this.greeting = (
-            "Здравствуйте! Я помогу вам создавать, " +
-            "изменять, завершать и удалять задачи " +
-            "в Todoist. Чем могу помочь?"
+            "Здравствуйте! Я помогу вам управлять задачами в Todoist, " +
+            "работать с документами и анализировать совещания. " +
+            "Чем могу помочь?"
         );
     }
 
     async init() {
 
         this.bindEvents();
+        this.bindKnowledgeEvents();
         this.resetLocalChat();
         this.updateControls();
 
@@ -73,15 +78,12 @@ class TodoistApp {
 
     async request(url, method = "GET", body = null) {
 
-        const options = {
-            method: method,
-            cache: "no-store",
-            headers: {
-                "Content-Type": "application/json"
-            }
-        };
-
-        if (body !== null) {
+        const options = {method, cache: "no-store"};
+        if (body instanceof FormData) {
+            // Браузер сам задаёт multipart boundary.
+            options.body = body;
+        } else if (body !== null) {
+            options.headers = {"Content-Type": "application/json"};
             options.body = JSON.stringify(body);
         }
 
@@ -227,6 +229,12 @@ class TodoistApp {
 
         if (viewName === "tasks") {
             this.scrollChat();
+        } else if (viewName === "documents") {
+            void this.loadMaterials("document");
+        } else if (viewName === "meetings") {
+            void this.loadMaterials("meeting");
+        } else if (viewName === "proposed-tasks" && !this.proposedLoaded) {
+            void this.loadProposedTasks();
         }
     }
 
@@ -259,6 +267,13 @@ class TodoistApp {
 
         this.elements.saveSettings.disabled =
             settingsDisabled;
+
+        document.querySelectorAll(
+            "#documents-view button, #documents-view input, " +
+            "#meetings-view button, #meetings-view input, " +
+            "#proposed-tasks-view button, #proposed-tasks-view input, " +
+            "#proposed-tasks-view textarea, #proposed-tasks-view select"
+        ).forEach(control => { control.disabled = busy; });
     }
 
     setProcessing(value, mode = "chat") {
@@ -1199,6 +1214,308 @@ class TodoistApp {
 
             container.appendChild(item);
         });
+    }
+
+    // ==========================================
+    // Документы и совещания
+    // ==========================================
+
+    bindKnowledgeEvents() {
+        for (const kind of ["document", "meeting"]) {
+            const plural = `${kind}s`;
+            const el = id => document.getElementById(id);
+            el(`${kind}-upload-form`).addEventListener("submit", event => {
+                event.preventDefault();
+                void this.uploadMaterial(kind);
+            });
+            el(`refresh-${plural}`).addEventListener("click", () => {
+                void this.loadMaterials(kind);
+            });
+            el(`close-${kind}-preview`).addEventListener("click", () => {
+                this.selectedMaterials[kind] = null;
+                el(`${kind}-preview`).hidden = true;
+            });
+            el(`extract-${kind}-tasks`).addEventListener("click", () => {
+                const id = this.selectedMaterials[kind];
+                if (id) void this.extractTasks(kind, id);
+            });
+        }
+        document.getElementById("create-document-chat")
+            .addEventListener("click", () => {
+                if (this.isProcessing) return;
+                this.showView("tasks");
+                if (!this.elements.messageInput.value.trim()) {
+                    this.elements.messageInput.value = "Создай документ на основе ";
+                }
+                this.elements.messageInput.focus();
+            });
+        document.getElementById("refresh-proposed-tasks")
+            .addEventListener("click", () => {
+                void this.loadProposedTasks();
+            });
+    }
+
+    showSectionStatus(id, message, type = "info") {
+        const element = document.getElementById(id);
+        element.textContent = message;
+        element.classList.remove("error", "success");
+        if (type !== "info") element.classList.add(type);
+    }
+
+    async loadMaterials(kind) {
+        const plural = `${kind}s`;
+        const container = document.getElementById(`${plural}-list`);
+        const requestId = ++this.materialRequests[kind];
+        try {
+            const data = await this.request(`/api/materials?kind=${kind}`);
+            if (requestId !== this.materialRequests[kind]) return;
+            container.replaceChildren();
+            const materials = data.materials || [];
+            if (!materials.length) {
+                container.appendChild(this.createElement("div", "empty-state",
+                    kind === "document" ? "Нет документов" : "Нет совещаний"));
+            }
+            for (const material of materials) {
+                const card = this.createElement("article", "material-card");
+                card.appendChild(this.createElement("h3", "material-title", material.title));
+                const details = [material.filename || "Создано в приложении"];
+                if (material.created_at) {
+                    details.push(new Date(material.created_at).toLocaleString("ru-RU"));
+                }
+                card.appendChild(this.createElement("div", "material-meta", details.join(" · ")));
+                const actions = this.createElement("div", "material-actions");
+                const open = this.createElement("button", "secondary-button", "Открыть");
+                open.type = "button";
+                open.addEventListener("click", () => void this.openMaterial(kind, material.id));
+                const extract = this.createElement("button", "primary-button", "Найти поручения");
+                extract.type = "button";
+                extract.addEventListener("click", () => void this.extractTasks(kind, material.id));
+                actions.append(open, extract);
+                card.appendChild(actions);
+                container.appendChild(card);
+            }
+            this.updateControls();
+            return true;
+        } catch (error) {
+            if (requestId === this.materialRequests[kind]) {
+                this.showSectionStatus(`${plural}-status`, error.message, "error");
+            }
+            return false;
+        }
+    }
+
+    async uploadMaterial(kind) {
+        if (this.isProcessing) return;
+        const plural = `${kind}s`;
+        const form = document.getElementById(`${kind}-upload-form`);
+        const file = document.getElementById(`${kind}-file`).files[0];
+        if (!file) return;
+        const body = new FormData(form);
+        body.set("kind", kind);
+        const audio = /\.wav$/i.test(file.name);
+        this.setProcessing(true, "materials");
+        this.showSectionStatus(`${plural}-status`, audio
+            ? "Загрузка и распознавание аудио..." : "Загрузка материала...");
+        try {
+            const data = await this.request("/api/materials/upload", "POST", body);
+            form.reset();
+            const loaded = await this.loadMaterials(kind);
+            this.renderMaterial(kind, data.material);
+            if (loaded) this.showSectionStatus(`${plural}-status`,
+                "Материал сохранён. Нажмите «Найти поручения» для анализа.", "success");
+            this.addNotification("Материал добавлен", data.material.title, "success");
+        } catch (error) {
+            this.showSectionStatus(`${plural}-status`, error.message, "error");
+        } finally {
+            this.setProcessing(false);
+        }
+    }
+
+    renderMaterial(kind, material) {
+        this.selectedMaterials[kind] = material.id;
+        document.getElementById(`${kind}-preview-title`).textContent = material.title;
+        document.getElementById(`${kind}-preview-content`).textContent = material.content;
+        document.getElementById(`${kind}-preview`).hidden = false;
+    }
+
+    async openMaterial(kind, id) {
+        if (this.isProcessing) return;
+        this.setProcessing(true, "materials");
+        try {
+            const material = await this.request(`/api/materials/${encodeURIComponent(id)}`);
+            this.renderMaterial(kind, material);
+            this.showSectionStatus(`${kind}s-status`, "");
+            const preview = document.getElementById(`${kind}-preview`);
+            if (!preview.closest(".view").hidden) preview.scrollIntoView({block: "nearest"});
+        } catch (error) {
+            this.showSectionStatus(`${kind}s-status`, error.message, "error");
+        } finally {
+            this.setProcessing(false);
+        }
+    }
+
+    async extractTasks(kind, id) {
+        if (this.isProcessing) return;
+        const statusId = `${kind}s-status`;
+        this.setProcessing(true, "extraction");
+        this.showSectionStatus(statusId, "AI анализирует материал...");
+        try {
+            const data = await this.request(
+                `/api/proposed-tasks/extract/${encodeURIComponent(id)}`, "POST");
+            const message = `Найдено поручений: ${data.extracted_count}. Новых сохранено: ${data.saved_count}.`;
+            this.showSectionStatus(statusId, message, "success");
+            this.addNotification("Анализ материала", message, "success");
+            await this.loadProposedTasks();
+            this.showView("proposed-tasks");
+        } catch (error) {
+            this.showSectionStatus(statusId, error.message, "error");
+        } finally {
+            this.setProcessing(false);
+        }
+    }
+
+    // ==========================================
+    // Предлагаемые задачи
+    // ==========================================
+
+    async loadProposedTasks() {
+        const requestId = ++this.proposedRequestId;
+        try {
+            const data = await this.request("/api/proposed-tasks");
+            if (requestId !== this.proposedRequestId) return false;
+            this.proposedLoaded = true;
+            this.renderProposedTasks(data.tasks || []);
+            this.showSectionStatus("proposed-tasks-status", "");
+            return true;
+        } catch (error) {
+            if (requestId === this.proposedRequestId) {
+                this.showSectionStatus("proposed-tasks-status", error.message, "error");
+            }
+            return false;
+        }
+    }
+
+    renderProposedTasks(tasks) {
+        const container = document.getElementById("proposed-tasks-list");
+        container.replaceChildren();
+        const pending = tasks.filter(task => task.status === "pending").length;
+        document.getElementById("proposed-tasks-count").textContent =
+            `Ожидают подтверждения: ${pending} · Отправлено: ${tasks.length - pending}`;
+        if (!tasks.length) {
+            container.appendChild(this.createElement("div", "empty-state", "Пока нет предлагаемых задач"));
+        }
+        for (const task of tasks) container.appendChild(this.createProposedTaskCard(task));
+        this.updateControls();
+    }
+
+    createProposedTaskCard(task) {
+        const card = this.createElement("article", `proposed-task-card priority-${task.priority}`);
+        const created = task.status === "created";
+        if (created) card.classList.add("created");
+        card.appendChild(this.createElement("h3", "proposed-task-title", task.content));
+        card.appendChild(this.createElement("div", "proposed-task-source",
+            `${task.source_kind === "meeting" ? "Совещание" : "Документ"}: ${task.source_title}`));
+        if (created) {
+            if (task.description) card.appendChild(this.createElement("div", "task-description", task.description));
+            card.appendChild(this.createElement("div", "task-date",
+                task.due_date ? `Срок: ${this.formatDate(task.due_date)}` : "Срок не установлен"));
+            card.appendChild(this.createElement("span", `priority-badge priority-${task.priority}`,
+                this.priorityLabels[task.priority]));
+            card.appendChild(this.createElement("div", "proposed-task-status created",
+                "Отправлено в Todoist · сохранённая копия при отправке"));
+            return card;
+        }
+        const form = this.createElement("form", "proposed-task-form");
+        const title = this.createElement("input");
+        title.type = "text";
+        title.required = true;
+        title.maxLength = 500;
+        title.value = task.content;
+        const description = this.createElement("textarea");
+        description.rows = 3;
+        description.maxLength = 4000;
+        description.value = task.description || "";
+        const date = this.createElement("input");
+        date.type = "date";
+        date.value = task.due_date || "";
+        const priority = this.createElement("select");
+        for (const value of [1, 2, 3, 4]) {
+            const option = this.createElement("option", "", this.priorityLabels[value]);
+            option.value = String(value);
+            priority.appendChild(option);
+        }
+        priority.value = String(task.priority);
+        const field = (labelText, control) => {
+            const wrapper = this.createElement("div", "proposed-task-field");
+            const label = this.createElement("label", "", labelText);
+            control.id = `proposed-${task.id}-${control === title ? "title" : control === description ? "description" : control === date ? "date" : "priority"}`;
+            label.htmlFor = control.id;
+            wrapper.append(label, control);
+            return wrapper;
+        };
+        const fields = this.createElement("div", "proposed-task-fields");
+        fields.append(field("Срок (необязательно)", date), field("Приоритет", priority));
+        form.append(field("Название", title), field("Описание", description), fields);
+        const status = this.createElement("div", "proposed-task-status", "Ожидает подтверждения");
+        status.setAttribute("role", "status");
+        const actions = this.createElement("div", "proposed-task-actions");
+        const save = this.createElement("button", "secondary-button", "Сохранить изменения");
+        save.type = "submit";
+        const send = this.createElement("button", "primary-button", "Создать в Todoist");
+        send.type = "button";
+        actions.append(save, send);
+        form.append(actions, status);
+        card.appendChild(form);
+        const submit = async create => {
+            if (this.isProcessing || !form.reportValidity()) return;
+            const content = title.value.trim();
+            if (!content) {
+                status.textContent = "Введите название задачи";
+                status.classList.add("error");
+                return;
+            }
+            const data = {content, description: description.value.trim(),
+                due_date: date.value || null, priority: Number(priority.value)};
+            status.classList.remove("error", "success");
+            status.textContent = create ? "Отправка в Todoist..." : "Сохранение...";
+            this.setProcessing(true, "proposed");
+            try {
+                const url = `/api/proposed-tasks/${encodeURIComponent(task.id)}`;
+                // Сохраняем актуальные значения формы перед отправкой.
+                const edited = await this.request(url, "PUT", data);
+                task = edited.task;
+                card.querySelector(".proposed-task-title").textContent = task.content;
+                for (const p of [1, 2, 3, 4]) card.classList.remove(`priority-${p}`);
+                card.classList.add(`priority-${task.priority}`);
+                if (create) {
+                    const result = await this.request(`${url}/create`, "POST");
+                    this.addNotification("Задача отправлена в Todoist", result.task.content, "success");
+                    // Обновляем только эту карточку: другие формы могут содержать несохранённые изменения.
+                    card.replaceWith(this.createProposedTaskCard(result.task));
+                    const list = document.getElementById("proposed-tasks-list");
+                    const count = list.querySelectorAll(".proposed-task-card").length;
+                    const sent = list.querySelectorAll(".proposed-task-card.created").length;
+                    document.getElementById("proposed-tasks-count").textContent =
+                        `Ожидают подтверждения: ${count - sent} · Отправлено: ${sent}`;
+                    await this.loadTasks();
+                } else {
+                    status.textContent = "Изменения сохранены";
+                    status.classList.add("success");
+                }
+            } catch (error) {
+                status.textContent = error.message;
+                status.classList.add("error");
+                if (create) await this.loadTasks();
+            } finally {
+                this.setProcessing(false);
+            }
+        };
+        form.addEventListener("submit", event => {
+            event.preventDefault();
+            void submit(false);
+        });
+        send.addEventListener("click", () => void submit(true));
+        return card;
     }
 
     // ==========================================

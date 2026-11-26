@@ -1,15 +1,22 @@
 
 import json
 
-from collections import deque
 from datetime import date
 from pathlib import Path
+from uuid import uuid4
 
-from agents import Agent, Runner, ModelSettings
+from agents import (
+    Agent,
+    Runner,
+    RunConfig,
+    SQLiteSession,
+    ModelSettings,
+)
 
 from src.providers.university_model_provider import (
     UniversityModelProvider,
 )
+
 from src.services.todoist_client import TodoistClient
 from src.services.todoist_tools import TodoistTools
 
@@ -31,49 +38,83 @@ class TodoistAssistant:
         model_provider: UniversityModelProvider,
         todoist_client: TodoistClient,
     ):
-        self._model_provider = model_provider
-        self._todoist_tools = TodoistTools(todoist_client)
-        self._instructions = self._load_prompt()
 
-        self._history = deque(
-            maxlen=self.MAX_HISTORY_MESSAGES
+        self._prompt = self.PROMPT_PATH.read_text(
+            encoding="utf-8"
+        ).strip()
+
+        # Штатная память OpenAI Agents SDK.
+        self._session = SQLiteSession(
+            session_id=str(uuid4())
+        )
+
+        # Настройки передачи истории модели.
+        self._run_config = RunConfig(
+            session_input_callback=self._filter_history,
         )
 
         self._agent = Agent(
             name="Todoist Assistant",
             instructions=self._get_instructions,
-            model=self._model_provider.get_model(),
-            tools=self._todoist_tools.get_tools(),
+            model=model_provider.get_model(),
+
+            tools=TodoistTools(
+                todoist_client
+            ).get_tools(),
+
             model_settings=ModelSettings(
                 max_tokens=512,
                 store=False,
             ),
         )
 
-    def _load_prompt(self) -> str:
-        """Загрузка системного промпта."""
-
-        return self.PROMPT_PATH.read_text(
-            encoding="utf-8"
-        )
-
-    def _get_instructions(self, context, agent) -> str:
-        """Добавление актуальной даты в промпт."""
+    def _get_instructions(
+        self,
+        context,
+        agent,
+    ) -> str:
+        """Формирование системного промпта."""
 
         return (
-            f"{self._instructions}\n\n"
-            f"Текущая дата: {date.today().isoformat()}"
+            self._prompt
+            + "\n\n"
+            + f"Текущая дата: {date.today().isoformat()}"
         )
 
-    def _get_history(self) -> list:
-        """Получение ограниченной истории диалога."""
+    def _filter_history(
+        self,
+        history: list,
+        new_input: list,
+    ) -> list:
+        """Ограничение истории перед отправкой модели."""
 
-        history = list(self._history)
+        # SDK хранит полную историю, включая
+        # вызовы инструментов и их результаты.
+        #
+        # В модель повторно передаём только
+        # сообщения пользователя и агента.
 
-        while history:
+        messages = [
+            item
+            for item in history
+            if item.get("role") in (
+                "user",
+                "assistant",
+            )
+            and item.get("type", "message") == "message"
+        ]
+
+        messages = messages[
+            -self.MAX_HISTORY_MESSAGES:
+        ]
+
+        # Ограничиваем размер истории в байтах.
+
+        while messages:
+
             history_size = len(
                 json.dumps(
-                    history,
+                    messages,
                     ensure_ascii=False,
                 ).encode("utf-8")
             )
@@ -81,18 +122,33 @@ class TodoistAssistant:
             if history_size <= self.MAX_HISTORY_BYTES:
                 break
 
-            # Удаляем самую старую пару сообщений
-            history = history[2:]
+            messages.pop(0)
 
-        return history
+        # История не должна начинаться
+        # с ответа на уже удалённый запрос.
+
+        while (
+            messages
+            and messages[0].get("role") != "user"
+        ):
+            messages.pop(0)
+
+        return messages + new_input
 
     def clear_history(self) -> None:
-        """Очистка истории диалога."""
+        """Создание новой чистой сессии."""
 
-        self._history.clear()
+        self._session.close()
 
-    async def run(self, message: str):
-        """Выполнение запроса с учётом истории."""
+        self._session = SQLiteSession(
+            session_id=str(uuid4())
+        )
+
+    async def run(
+        self,
+        message: str,
+    ):
+        """Выполнение запроса пользователя."""
 
         message = message.strip()
 
@@ -101,25 +157,12 @@ class TodoistAssistant:
                 "Сообщение не может быть пустым"
             )
 
-        user_message = {
-            "role": "user",
-            "content": message,
-        }
-
-        messages = self._get_history()
-        messages.append(user_message)
-
         result = await Runner.run(
             self._agent,
-            input=messages,
+            input=message,
+            session=self._session,
+            run_config=self._run_config,
             max_turns=6,
         )
-
-        self._history.append(user_message)
-
-        self._history.append({
-            "role": "assistant",
-            "content": str(result.final_output),
-        })
 
         return result

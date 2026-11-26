@@ -1,4 +1,3 @@
-
 import asyncio
 
 from contextlib import asynccontextmanager
@@ -22,6 +21,7 @@ from src.settings import SettingsStore
 from src.providers.university_model_provider import (
     UniversityModelProvider,
 )
+
 from src.services.todoist_client import TodoistClient
 
 from src.services.connection_validator import (
@@ -29,7 +29,13 @@ from src.services.connection_validator import (
     ConnectionValidationError,
 )
 
-from src.todoist_assistant import TodoistAssistant
+from src.services.knowledge_base import KnowledgeBase
+from src.services.proposed_tasks import ProposedTaskStore
+
+from src.materials_api import router as materials_router
+from src.proposed_tasks_api import router as proposed_tasks_router
+
+from src.supervisor_assistant import SupervisorAssistant
 
 
 BASE_DIR = Path(__file__).resolve().parents[1]
@@ -86,6 +92,12 @@ async def lifespan(app: FastAPI):
         api_token=settings.todoist_api_token,
     )
 
+    # Единая база знаний.
+
+    knowledge_base = KnowledgeBase()
+
+    proposed_task_store = ProposedTaskStore(knowledge_base.db_path)
+
     provider = UniversityModelProvider(
         api_token=settings.mcp_api_token,
         model_name=MODEL_NAME,
@@ -101,10 +113,17 @@ async def lifespan(app: FastAPI):
     app.state.todoist_client = todoist_client
     app.state.model_provider = provider
 
+    app.state.knowledge_base = knowledge_base
+    app.state.proposed_task_store = proposed_task_store
+
     app.state.sessions = {}
     app.state.agent_lock = asyncio.Lock()
 
     print("AI Assistant API запущен")
+
+    print(
+        f"База знаний: {knowledge_base.db_path}"
+    )
 
     try:
 
@@ -121,13 +140,14 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Todoist AI Assistant",
-    description="AI-агент для управления задачами",
-    version="1.0.0",
+    description=(
+        "AI-агент для управления задачами, "
+        "документами и совещаниями"
+    ),
+    version="2.0.0",
     lifespan=lifespan,
 )
 
-
-# Приложение предназначено для локальной работы.
 
 app.add_middleware(
     TrustedHostMiddleware,
@@ -139,6 +159,14 @@ app.add_middleware(
 
 
 # ==========================================
+# Подключение API документов и совещаний
+# ==========================================
+
+app.include_router(materials_router)
+app.include_router(proposed_tasks_router)
+
+
+# ==========================================
 # Безопасная обработка ошибок валидации
 # ==========================================
 
@@ -147,9 +175,6 @@ async def validation_error_handler(
     request: Request,
     error: RequestValidationError,
 ):
-
-    # Не возвращаем введённые токены
-    # в сообщениях об ошибках валидации.
 
     if request.url.path == "/api/settings":
 
@@ -214,13 +239,22 @@ def format_task(
 
     return {
         "id": task["id"],
+
         "content": task["content"],
-        "description": task.get("description", ""),
+
+        "description": task.get(
+            "description",
+            "",
+        ),
+
         "due_date": (
             task.get("due") or {}
         ).get("date"),
+
         "priority": task["priority"],
+
         "status": status,
+
         "completed_at": (
             task.get("completed_at")
             if status == "completed"
@@ -295,7 +329,9 @@ async def get_tasks():
 
     except Exception as error:
 
-        print(f"[ERROR] {type(error).__name__}")
+        print(
+            f"[ERROR] {type(error).__name__}"
+        )
 
         raise HTTPException(
             status_code=502,
@@ -324,9 +360,16 @@ async def chat(request: ChatRequest):
         if request.session_id not in sessions:
 
             sessions[request.session_id] = (
-                TodoistAssistant(
-                    model_provider=app.state.model_provider,
-                    todoist_client=app.state.todoist_client,
+                SupervisorAssistant(
+                    model_provider=(
+                        app.state.model_provider
+                    ),
+                    todoist_client=(
+                        app.state.todoist_client
+                    ),
+                    knowledge_base=(
+                        app.state.knowledge_base
+                    ),
                 )
             )
 
@@ -341,7 +384,9 @@ async def chat(request: ChatRequest):
             usage = result.context_wrapper.usage
 
             return {
-                "answer": str(result.final_output),
+                "answer": str(
+                    result.final_output
+                ),
 
                 "usage": {
                     "requests": usage.requests,
@@ -353,7 +398,9 @@ async def chat(request: ChatRequest):
 
         except Exception as error:
 
-            print(f"[ERROR] {type(error).__name__}")
+            print(
+                f"[ERROR] {type(error).__name__}"
+            )
 
             raise HTTPException(
                 status_code=502,
@@ -463,21 +510,22 @@ async def update_settings(
                 detail=str(error),
             ) from None
 
-        # Если настройки не изменились,
-        # достаточно проверки подключения.
-
         if updated_settings == current_settings:
 
             return {
                 "success": True,
+
                 "changed": False,
+
                 "message": (
                     "Подключения успешно проверены. "
                     "Настройки не изменились."
                 ),
+
                 "settings": (
                     current_settings.public_data()
                 ),
+
                 "connections": connections,
             }
 
@@ -500,7 +548,7 @@ async def update_settings(
                 model_name=MODEL_NAME,
             )
 
-            # 4. Сохраняем настройки в .env.
+            # 4. Сохраняем настройки.
 
             app.state.settings_store.save(
                 updated_settings
@@ -511,8 +559,11 @@ async def update_settings(
             if new_provider is not None:
 
                 try:
+
                     await new_provider.close()
+
                 except Exception:
+
                     pass
 
             print(
@@ -534,10 +585,8 @@ async def update_settings(
         app.state.settings = updated_settings
 
         app.state.todoist_client = new_client
-        app.state.model_provider = new_provider
 
-        # Старые агенты содержат ссылки
-        # на предыдущие подключения.
+        app.state.model_provider = new_provider
 
         app.state.sessions.clear()
 
@@ -560,12 +609,16 @@ async def update_settings(
 
         return {
             "success": True,
+
             "changed": True,
+
             "message": (
                 "Настройки сохранены и применены"
             ),
+
             "settings": (
                 updated_settings.public_data()
             ),
+
             "connections": connections,
         }
