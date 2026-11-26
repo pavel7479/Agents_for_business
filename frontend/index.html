@@ -1,0 +1,296 @@
+
+<!DOCTYPE html>
+<html lang="ru">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport"
+          content="width=device-width, initial-scale=1.0">
+
+    <title>Todoist AI Assistant</title>
+
+    <link rel="stylesheet" href="/static/styles.css">
+    <script src="/static/app.js" defer></script>
+</head>
+
+<body>
+
+    <header class="app-header">
+
+        <div class="brand">
+            <div class="brand-icon">✓</div>
+            <h1>Todoist AI Assistant</h1>
+        </div>
+
+        <div id="connection-status" class="connection-status">
+            Подключение...
+        </div>
+
+    </header>
+
+    <div class="app-layout">
+
+        <!-- Левая колонка -->
+
+        <aside class="sidebar">
+
+            <div class="sidebar-title">
+                Рабочая область
+            </div>
+
+            <nav class="navigation">
+
+                <button class="nav-button active"
+                        data-view="tasks">
+                    <span>☷</span>
+                    Задачи
+                </button>
+
+                <button class="nav-button"
+                        data-view="notifications">
+                    <span>♧</span>
+                    Уведомления
+                </button>
+
+                <button class="nav-button"
+                        data-view="settings">
+                    <span>⚙</span>
+                    Настройки
+                </button>
+
+            </nav>
+
+            <div class="model-info">
+
+                <div class="small-label">
+                    AI-модель
+                </div>
+
+                <strong id="model-name">
+                    GPT-6 Luna
+                </strong>
+
+                <div class="muted">
+                    OpenAI Agents SDK
+                </div>
+
+            </div>
+
+        </aside>
+
+        <!-- Центральная колонка -->
+
+        <main class="main-panel">
+
+            <!-- Представление чата -->
+
+            <section id="tasks-view" class="view">
+
+                <div class="panel-header">
+
+                    <div>
+                        <h2>AI-ассистент</h2>
+                        <p>
+                            Управляйте задачами обычным языком
+                        </p>
+                    </div>
+
+                    <button id="reset-chat"
+                            class="secondary-button">
+                        Новый чат
+                    </button>
+
+                </div>
+
+                <div id="chat-messages"
+                     class="chat-messages"
+                     aria-live="polite">
+
+                    <div class="message assistant">
+
+                        <div class="message-author">
+                            AI-ассистент
+                        </div>
+
+                        <div class="message-content">
+                            Здравствуйте! Я помогу вам
+                            создавать, изменять, завершать
+                            и удалять задачи в Todoist.
+                            Чем могу помочь?
+                        </div>
+
+                    </div>
+
+                </div>
+
+                <div id="typing-indicator"
+                     class="typing-indicator"
+                     hidden>
+                    Ассистент обрабатывает запрос...
+                </div>
+
+                <div class="chat-bottom">
+
+                    <form id="chat-form">
+
+                        <textarea
+                            id="message-input"
+                            placeholder="Введите сообщение..."
+                            maxlength="1000"
+                            rows="2"
+                            required
+                        ></textarea>
+
+                        <button
+                            id="send-button"
+                            type="submit"
+                            class="primary-button">
+                            Отправить
+                        </button>
+
+                    </form>
+
+                    <div id="usage-info" class="usage-info">
+                        Использовано токенов: 0
+                    </div>
+
+                </div>
+
+            </section>
+
+            <!-- Представление уведомлений -->
+
+            <section id="notifications-view"
+                     class="view"
+                     hidden>
+
+                <div class="panel-header">
+                    <div>
+                        <h2>Уведомления</h2>
+                        <p>События и изменения задач</p>
+                    </div>
+                </div>
+
+                <div id="notifications-list"
+                     class="notifications-list">
+
+                    <div class="empty-state">
+                        Пока нет уведомлений
+                    </div>
+
+                </div>
+
+            </section>
+
+            <!-- Представление настроек -->
+
+            <section id="settings-view"
+                     class="view"
+                     hidden>
+
+                <div class="panel-header">
+                    <div>
+                        <h2>Настройки</h2>
+                        <p>Настройки подключения к сервисам</p>
+                    </div>
+                </div>
+
+                <div class="settings-content">
+
+                    <form id="settings-form">
+
+                        <label for="mcp-url">
+                            MCP Server URL
+                        </label>
+
+                        <input
+                            id="mcp-url"
+                            type="url"
+                            value="https://ai-api.neural-university.ru/mcp"
+                        >
+
+                        <label for="mcp-token">
+                            MCP API Token
+                        </label>
+
+                        <input
+                            id="mcp-token"
+                            type="password"
+                            placeholder="Введите новый токен"
+                            autocomplete="off"
+                        >
+
+                        <label for="todoist-token">
+                            Todoist API Token
+                        </label>
+
+                        <input
+                            id="todoist-token"
+                            type="password"
+                            placeholder="Введите новый токен"
+                            autocomplete="off"
+                        >
+
+                        <button type="submit"
+                                class="primary-button"
+                                disabled>
+                            Сохранить настройки
+                        </button>
+
+                        <div id="settings-status"
+                             class="muted">
+                            Настройки подключения пока
+                            загружаются из .env.
+                        </div>
+
+                    </form>
+
+                </div>
+
+            </section>
+
+        </main>
+
+        <!-- Правая колонка -->
+
+        <aside class="tasks-panel">
+
+            <div class="panel-header">
+
+                <div>
+                    <h2>Мои задачи</h2>
+                    <p>Синхронизация с Todoist</p>
+                </div>
+
+                <button id="refresh-tasks"
+                        class="secondary-button"
+                        title="Обновить список задач"
+                        aria-label="Обновить список задач">
+                    ↻
+                </button>
+
+            </div>
+
+            <div id="tasks-count" class="tasks-count">
+                Активных задач: 0
+            </div>
+
+            <div id="tasks-list" class="tasks-list">
+
+                <div class="empty-state">
+                    Загрузка задач...
+                </div>
+
+            </div>
+
+            <div id="sync-status" class="sync-status">
+                Ожидание синхронизации
+            </div>
+
+        </aside>
+
+    </div>
+
+</body>
+
+</html>
