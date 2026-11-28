@@ -977,3 +977,112 @@ select:focus-visible {
         flex: 1 1 140px;
     }
 }
+
+/* Telegram: компактная переписка */
+
+#telegram-view .telegram-content {
+    gap: 12px;
+    overflow: hidden;
+}
+
+#telegram-view .telegram-controls {
+    flex: 0 0 auto;
+    padding: 14px 16px;
+    gap: 8px;
+}
+
+#telegram-group {
+    width: 100%;
+    min-width: 0;
+    min-height: 40px;
+    padding: 8px 12px;
+    font: inherit;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+}
+
+#telegram-group:disabled {
+    opacity: 0.65;
+    cursor: not-allowed;
+}
+
+#refresh-telegram {
+    font-size: 22px;
+    line-height: 1;
+}
+
+#telegram-chat {
+    color: var(--primary-hover);
+    font-weight: 600;
+}
+
+#telegram-status:empty,
+#telegram-messages-count:empty {
+    display: none;
+}
+
+#telegram-messages-count {
+    flex: 0 0 auto;
+}
+
+#telegram-view .telegram-messages {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    gap: 8px;
+    padding: 2px 4px 8px 0;
+}
+
+#telegram-view .telegram-message {
+    flex: 0 0 auto;
+    padding: 10px 14px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: baseline;
+    gap: 4px 12px;
+}
+
+#telegram-view .telegram-message .material-title {
+    margin: 0;
+    font-size: 14px;
+    color: var(--text);
+}
+
+#telegram-view .telegram-message .material-meta {
+    margin: 0;
+    font-size: 11px;
+    text-align: right;
+}
+
+#telegram-view .telegram-message .task-description {
+    grid-column: 1 / -1;
+    margin: 0;
+    color: var(--text);
+    font-size: 14px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+/* Оформление ответов бота после назначения класса в JS. */
+#telegram-view .telegram-message.telegram-bot {
+    background: #eff6ff;
+    border-left-color: #64748b;
+}
+
+@media (max-width: 900px) {
+    #telegram-view .telegram-content {
+        padding: 14px;
+    }
+    #telegram-view .telegram-controls {
+        padding: 12px;
+    }
+    #telegram-view .telegram-message {
+        grid-template-columns: minmax(0, 1fr);
+    }
+    #telegram-view .telegram-message .material-meta {
+        text-align: left;
+    }
+}

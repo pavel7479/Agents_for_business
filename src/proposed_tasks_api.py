@@ -1,10 +1,13 @@
-
 import asyncio
 
 from fastapi import APIRouter, HTTPException, Request
 
 from src.services.proposed_tasks import ProposedTaskData
 from src.services.task_extractor import TaskExtractor
+from src.services.proposed_task_service import (
+    ProposedTaskService,
+    ProposedTaskError,
+)
 
 
 router = APIRouter(
@@ -115,7 +118,7 @@ async def update_proposed_task(
 
             raise HTTPException(
                 status_code=409,
-                detail="Задача уже отправлена в Todoist",
+                detail="Задача не ожидает подтверждения",
             )
 
         updated = await asyncio.to_thread(
@@ -138,107 +141,38 @@ async def update_proposed_task(
 
 
 @router.post("/{task_id}/create")
-async def create_in_todoist(
-    task_id: str,
-    request: Request,
-):
+async def create_in_todoist(task_id: str, request: Request):
 
     state = request.app.state
 
     async with state.agent_lock:
-
-        store = state.proposed_task_store
-
-        task = await asyncio.to_thread(
-            store.get_task,
-            task_id,
+        service = ProposedTaskService(
+            store=state.proposed_task_store,
+            todoist_client=state.todoist_client,
         )
-
-        if task is None:
-
-            raise HTTPException(
-                status_code=404,
-                detail="Задача не найдена",
-            )
-
-        if task["status"] == "created":
-
-            return {
-                "success": True,
-                "already_created": True,
-                "task": task,
-            }
-
         try:
-
-            todoist_task = await (
-                state.todoist_client.create_task(
-                    content=task["content"],
-                    description=task["description"],
-                    due_date=task["due_date"],
-                    priority=task["priority"],
-                )
-            )
-
-            todoist_id = todoist_task.get("id")
-
-            if not todoist_id:
-
-                raise RuntimeError(
-                    "Todoist не вернул ID задачи"
-                )
-
-        except Exception as error:
-
-            print(
-                "[TODOIST ERROR]",
-                type(error).__name__,
-            )
-
+            return await service.create_in_todoist(task_id)
+        except ProposedTaskError as error:
             raise HTTPException(
-                status_code=502,
-                detail=(
-                    "Создание задачи в Todoist "
-                    "не подтверждено. "
-                    "Проверьте список задач "
-                    "перед повторной отправкой."
-                ),
+                status_code=error.status_code,
+                detail=str(error),
             ) from None
 
+
+@router.post("/{task_id}/reject")
+async def reject_proposed_task(task_id: str, request: Request):
+
+    state = request.app.state
+
+    async with state.agent_lock:
+        service = ProposedTaskService(
+            store=state.proposed_task_store,
+            todoist_client=state.todoist_client,
+        )
         try:
-
-            updated = await asyncio.to_thread(
-                store.mark_created,
-                task_id,
-                str(todoist_id),
-            )
-
-            if updated is None:
-
-                raise RuntimeError(
-                    "Не удалось обновить статус"
-                )
-
-        except Exception as error:
-
-            print(
-                "[DATABASE ERROR]",
-                type(error).__name__,
-            )
-
+            return await service.reject(task_id)
+        except ProposedTaskError as error:
             raise HTTPException(
-                status_code=500,
-                detail=(
-                    "Задача создана в Todoist, "
-                    "но её локальный статус "
-                    "не обновлён. "
-                    "Не отправляйте её повторно."
-                ),
+                status_code=error.status_code,
+                detail=str(error),
             ) from None
-
-    return {
-        "success": True,
-        "already_created": False,
-        "task": updated,
-        "message": "Задача создана в Todoist",
-    }

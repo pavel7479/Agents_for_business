@@ -30,6 +30,11 @@ class AppSettings:
         repr=False
     )
 
+    telegram_bot_token: str = field(
+        default="",
+        repr=False,
+    )
+
     def validate(self) -> None:
         """Проверка корректности настроек."""
 
@@ -48,6 +53,12 @@ class AppSettings:
             self.todoist_api_token,
             "Todoist API Token",
         )
+
+        if self.telegram_bot_token:
+            self._validate_token(
+                self.telegram_bot_token,
+                "Telegram Bot Token",
+            )
 
     @staticmethod
     def _validate_token(
@@ -84,6 +95,9 @@ class AppSettings:
             "todoist_token_configured": bool(
                 self.todoist_api_token
             ),
+            "telegram_token_configured": bool(
+                self.telegram_bot_token
+            ),
         }
 
     def with_updates(
@@ -91,6 +105,7 @@ class AppSettings:
         mcp_server_url: str | None = None,
         mcp_api_token: str | None = None,
         todoist_api_token: str | None = None,
+        telegram_bot_token: str | None = None,
     ) -> "AppSettings":
         """Создание обновлённой конфигурации."""
 
@@ -111,6 +126,12 @@ class AppSettings:
                 if todoist_api_token
                 and todoist_api_token.strip()
                 else self.todoist_api_token
+            ),
+            telegram_bot_token=(
+                telegram_bot_token.strip()
+                if telegram_bot_token
+                and telegram_bot_token.strip()
+                else self.telegram_bot_token
             ),
         )
 
@@ -159,6 +180,12 @@ class SettingsStore:
                 or os.environ.get("TODOIST_API_TOKEN")
                 or ""
             ),
+
+            telegram_bot_token=(
+                values.get("TELEGRAM_BOT_TOKEN")
+                or os.environ.get("TELEGRAM_BOT_TOKEN")
+                or ""
+            ),
         )
 
         settings.validate()
@@ -200,6 +227,9 @@ class SettingsStore:
 
                 "TODOIST_API_TOKEN":
                     settings.todoist_api_token,
+
+                "TELEGRAM_BOT_TOKEN":
+                    settings.telegram_bot_token,
             }
 
             for key, value in values.items():

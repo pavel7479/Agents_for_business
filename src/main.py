@@ -15,6 +15,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 
 from pydantic import BaseModel, Field, SecretStr
 from agents import set_tracing_disabled
+from aiogram import Bot
 
 from src.settings import SettingsStore
 
@@ -31,17 +32,30 @@ from src.services.connection_validator import (
 
 from src.services.knowledge_base import KnowledgeBase
 from src.services.proposed_tasks import ProposedTaskStore
+from src.services.proposed_task_service import (
+    ProposedTaskService,
+    ProposedTaskError,
+)
+from src.services.telegram_store import TelegramStore
+from src.services.telegram_bot_service import TelegramBotService
+from src.services.telegram_task_service import TelegramTaskService
 
 from src.materials_api import router as materials_router
 from src.proposed_tasks_api import router as proposed_tasks_router
+from src.telegram_api import router as telegram_router
 
 from src.supervisor_assistant import SupervisorAssistant
+from src.todoist_assistant import TodoistAssistant
 
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 FRONTEND_DIR = BASE_DIR / "frontend"
 
 MODEL_NAME = "gpt-6-luna"
+
+# Разрешённая тестовая группа Telegram.
+TELEGRAM_ALLOWED_CHAT_ID = -5565620992
+TELEGRAM_ALLOWED_USER_ID = 5944123526
 
 
 # ==========================================
@@ -74,10 +88,171 @@ class SettingsRequest(BaseModel):
 
     todoist_api_token: SecretStr | None = None
 
+    telegram_bot_token: SecretStr | None = None
+
 
 # ==========================================
 # Инициализация приложения
 # ==========================================
+
+async def run_telegram_service(service: TelegramBotService):
+    """Фоновое получение сообщений без вывода секретов."""
+
+    try:
+        await service.run()
+    except Exception as error:
+        print("[TELEGRAM ERROR]", type(error).__name__)
+
+
+async def handle_telegram_task_action(
+    app: FastAPI,
+    action: str,
+    task_id: str,
+) -> dict:
+    """Обработка кнопок через общий сервис подтверждения."""
+
+    state = app.state
+
+    # Настройки могут останавливать polling, удерживая agent_lock.
+    # Не ждём занятую блокировку внутри обработчика Telegram:
+    # иначе остановка polling и обработчик будут ждать друг друга.
+    if state.agent_lock.locked():
+        raise ProposedTaskError(
+            409,
+            "Ассистент занят. Повторите нажатие позже.",
+        )
+
+    async with state.agent_lock:
+        task = await asyncio.to_thread(
+            state.proposed_task_store.get_task, task_id
+        )
+        if task is None or task["source_kind"] != "telegram":
+            raise ProposedTaskError(404, "Поручение Telegram не найдено")
+
+        service = ProposedTaskService(
+            store=state.proposed_task_store,
+            todoist_client=state.todoist_client,
+        )
+
+        if action == "create":
+            return await service.create_in_todoist(task_id)
+        if action == "reject":
+            return await service.reject(task_id)
+
+        raise ProposedTaskError(400, "Неизвестное действие")
+
+
+async def handle_telegram_direct_request(app: FastAPI, text: str) -> str:
+    """Выполнение явного запроса владельца через существующего агента."""
+    state = app.state
+    # Не ждём lock, пока обновление настроек может останавливать polling.
+    if state.agent_lock.locked():
+        raise ProposedTaskError(409, "Ассистент занят. Повторите запрос позже.")
+
+    async with state.agent_lock:
+        assistant = TodoistAssistant(
+            model_provider=state.model_provider,
+            todoist_client=state.todoist_client,
+        )
+        result = await assistant.run(text)
+        answer = str(result.final_output or "").strip()
+        if not answer:
+            raise RuntimeError("Агент вернул пустой ответ")
+        return answer
+
+
+def start_telegram(app: FastAPI):
+    """Запуск polling при наличии токена."""
+
+    app.state.telegram_bot_service = None
+    app.state.telegram_polling_task = None
+
+    token = app.state.settings.telegram_bot_token
+
+    if not token:
+        return
+
+    async def on_task_action(action: str, task_id: str) -> dict:
+        return await handle_telegram_task_action(app, action, task_id)
+
+    async def on_new_message(message: dict) -> list[dict]:
+        # TaskExtractor использует собственное MCP-подключение и снимок
+        # настроек. Общий agent_lock здесь не нужен: не блокируем остановку
+        # polling при изменении настроек.
+        settings = app.state.settings
+        return await app.state.telegram_task_service.process_message(
+            message, settings
+        )
+
+    async def on_direct_request(text: str) -> str:
+        return await handle_telegram_direct_request(app, text)
+
+    service = TelegramBotService(
+        token=token,
+        store=app.state.telegram_store,
+        allowed_chat_id=TELEGRAM_ALLOWED_CHAT_ID,
+        allowed_user_id=TELEGRAM_ALLOWED_USER_ID,
+        on_task_action=on_task_action,
+        on_new_message=on_new_message,
+        on_direct_request=on_direct_request,
+    )
+
+    app.state.telegram_bot_service = service
+    app.state.telegram_polling_task = asyncio.create_task(
+        run_telegram_service(service)
+    )
+
+
+async def stop_telegram(app: FastAPI):
+    """Остановка polling перед завершением или сменой токена."""
+
+    task = app.state.telegram_polling_task
+    service = app.state.telegram_bot_service
+
+    if task is not None:
+        if not task.done():
+            try:
+                await asyncio.wait_for(service.stop(), timeout=10)
+            except Exception as error:
+                # Polling мог ещё не начаться или не успеть остановиться.
+                print("[TELEGRAM STOP]", type(error).__name__)
+                task.cancel()
+
+        await asyncio.gather(task, return_exceptions=True)
+
+    app.state.telegram_polling_task = None
+    app.state.telegram_bot_service = None
+
+
+async def validate_telegram(token: str) -> dict:
+    """Проверка токена и возможности получать сообщения через polling."""
+
+    if not token:
+        return {"configured": False}
+
+    try:
+        async with asyncio.timeout(15):
+            async with Bot(token=token) as bot:
+                me = await bot.get_me()
+                webhook = await bot.get_webhook_info()
+    except Exception:
+        raise HTTPException(
+            status_code=400,
+            detail="Не удалось проверить подключение к Telegram",
+        ) from None
+
+    if webhook.url:
+        raise HTTPException(
+            status_code=400,
+            detail="У бота активен webhook. Для приложения требуется polling.",
+        )
+
+    return {
+        "configured": True,
+        "username": me.username,
+        "can_read_all_group_messages": bool(me.can_read_all_group_messages),
+    }
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -115,6 +290,11 @@ async def lifespan(app: FastAPI):
 
     app.state.knowledge_base = knowledge_base
     app.state.proposed_task_store = proposed_task_store
+    app.state.telegram_store = TelegramStore(knowledge_base.db_path)
+    app.state.telegram_task_service = TelegramTaskService(
+        knowledge_base=knowledge_base,
+        proposed_task_store=proposed_task_store,
+    )
 
     app.state.sessions = {}
     app.state.agent_lock = asyncio.Lock()
@@ -125,11 +305,15 @@ async def lifespan(app: FastAPI):
         f"База знаний: {knowledge_base.db_path}"
     )
 
+    start_telegram(app)
+
     try:
 
         yield
 
     finally:
+
+        await stop_telegram(app)
 
         app.state.sessions.clear()
 
@@ -142,9 +326,9 @@ app = FastAPI(
     title="Todoist AI Assistant",
     description=(
         "AI-агент для управления задачами, "
-        "документами и совещаниями"
+        "документами, совещаниями и Telegram"
     ),
-    version="2.0.0",
+    version="3.0.0",
     lifespan=lifespan,
 )
 
@@ -164,6 +348,7 @@ app.add_middleware(
 
 app.include_router(materials_router)
 app.include_router(proposed_tasks_router)
+app.include_router(telegram_router)
 
 
 # ==========================================
@@ -370,6 +555,8 @@ async def chat(request: ChatRequest):
                     knowledge_base=(
                         app.state.knowledge_base
                     ),
+                    telegram_store=app.state.telegram_store,
+                    bot_service=app.state.telegram_bot_service,
                 )
             )
 
@@ -484,6 +671,12 @@ async def update_settings(
                         is not None
                         else None
                     ),
+                    telegram_bot_token=(
+                        request.telegram_bot_token
+                        .get_secret_value()
+                        if request.telegram_bot_token is not None
+                        else None
+                    ),
                 )
             )
 
@@ -510,7 +703,26 @@ async def update_settings(
                 detail=str(error),
             ) from None
 
+        connections["telegram"] = await validate_telegram(
+            updated_settings.telegram_bot_token
+        )
+
+        telegram_task = app.state.telegram_polling_task
+        telegram_restart = (
+            updated_settings.telegram_bot_token
+            != current_settings.telegram_bot_token
+            or (
+                bool(updated_settings.telegram_bot_token)
+                and (telegram_task is None or telegram_task.done())
+            )
+        )
+
         if updated_settings == current_settings:
+
+            if telegram_restart:
+                await stop_telegram(app)
+                start_telegram(app)
+                app.state.sessions.clear()
 
             return {
                 "success": True,
@@ -582,11 +794,17 @@ async def update_settings(
 
         old_provider = app.state.model_provider
 
+        if telegram_restart:
+            await stop_telegram(app)
+
         app.state.settings = updated_settings
 
         app.state.todoist_client = new_client
 
         app.state.model_provider = new_provider
+
+        if telegram_restart:
+            start_telegram(app)
 
         app.state.sessions.clear()
 

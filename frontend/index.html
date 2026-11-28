@@ -38,6 +38,9 @@
                 <button class="nav-button" data-view="proposed-tasks">
                     <span>☑</span> Предлагаемые задачи
                 </button>
+                <button class="nav-button" data-view="telegram">
+                    <span>➤</span> Telegram
+                </button>
                 <button class="nav-button" data-view="settings">
                     <span>⚙</span> Настройки
                 </button>
@@ -56,7 +59,7 @@
                 <div class="panel-header">
                     <div>
                         <h2>AI-ассистент</h2>
-                        <p>Управляйте задачами, документами и совещаниями обычным языком</p>
+                        <p>Управляйте задачами, документами, совещаниями и Telegram обычным языком</p>
                     </div>
                     <button id="reset-chat" class="secondary-button" type="button">
                         Новый чат
@@ -193,7 +196,7 @@
                 <div class="panel-header">
                     <div>
                         <h2>Предлагаемые задачи</h2>
-                        <p>Проверьте поручения из документов и совещаний перед отправкой в Todoist</p>
+                        <p>Проверьте поручения из документов, совещаний и Telegram перед отправкой в Todoist</p>
                     </div>
                     <button id="refresh-proposed-tasks" type="button" class="secondary-button"
                             aria-label="Обновить предлагаемые задачи">↻</button>
@@ -203,6 +206,35 @@
                     <div id="proposed-tasks-count" class="muted">Ожидают подтверждения: 0</div>
                     <div id="proposed-tasks-list" class="proposed-tasks-list">
                         <div class="empty-state">Список предлагаемых задач пока не загружен</div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Telegram -->
+            <section id="telegram-view" class="view" hidden>
+                <div class="panel-header">
+                    <div>
+                        <h2>Telegram</h2>
+                        <p>Группы и сохранённая переписка</p>
+                    </div>
+                    <button id="refresh-telegram" type="button" class="secondary-button"
+                            aria-label="Обновить группы и сообщения" title="Обновить группы и сообщения">↻</button>
+                </div>
+                <div class="materials-content telegram-content">
+                    <div class="material-upload-form telegram-controls">
+                        <label for="telegram-group">Группа Telegram</label>
+                        <select id="telegram-group" disabled>
+                            <option value="">Выберите группу</option>
+                        </select>
+                        <div id="telegram-group-info" class="muted"></div>
+                        <button id="telegram-chat" type="button" class="secondary-button" disabled>
+                            Написать в группу через AI
+                        </button>
+                    </div>
+                    <div id="telegram-status" class="muted" role="status"></div>
+                    <div id="telegram-messages-count" class="muted"></div>
+                    <div id="telegram-messages" class="materials-list telegram-messages">
+                        <div class="empty-state">Выберите группу для просмотра переписки</div>
                     </div>
                 </div>
             </section>
@@ -226,6 +258,9 @@
                         <label for="todoist-token">Todoist API Token</label>
                         <input id="todoist-token" type="password" placeholder="Введите новый токен"
                                autocomplete="off">
+                        <label for="telegram-token">Telegram Bot Token</label>
+                        <input id="telegram-token" type="password" placeholder="Введите новый токен"
+                               autocomplete="off" disabled>
                         <button type="submit" class="primary-button" disabled>
                             Сохранить настройки
                         </button>

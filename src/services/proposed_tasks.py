@@ -56,33 +56,88 @@ class ProposedTaskStore:
 
         return connection
 
+    @staticmethod
+    def _create_table(
+        connection: sqlite3.Connection,
+        *,
+        migration: bool = False,
+    ) -> None:
+        # Имена таблиц фиксированы и не зависят от ввода пользователя.
+        table_name = (
+            "proposed_tasks_new" if migration else "proposed_tasks"
+        )
+
+        connection.execute(f"""
+            CREATE TABLE {table_name} (
+                id TEXT PRIMARY KEY,
+                source_id TEXT NOT NULL,
+                extraction_key TEXT NOT NULL,
+                content TEXT NOT NULL,
+                description TEXT NOT NULL,
+                due_date TEXT,
+                priority INTEGER NOT NULL
+                    CHECK (priority BETWEEN 1 AND 4),
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'created', 'rejected')),
+                todoist_id TEXT,
+                created_at TEXT NOT NULL,
+
+                FOREIGN KEY (source_id)
+                    REFERENCES materials(id),
+
+                UNIQUE (source_id, extraction_key)
+            )
+        """)
+
     def _initialize(self) -> None:
+        """Создание таблицы или миграция старой схемы."""
 
         with closing(self._connect()) as connection:
 
             with connection:
 
+                # Явная транзакция включает все операции DDL.
+                connection.execute("BEGIN IMMEDIATE")
+
+                row = connection.execute("""
+                    SELECT sql FROM sqlite_master
+                    WHERE type = 'table' AND name = 'proposed_tasks'
+                """).fetchone()
+
+                if row is None:
+                    self._create_table(connection)
+                    return
+
+                if "'rejected'" in row["sql"]:
+                    return
+
+                self._create_table(connection, migration=True)
+
                 connection.execute("""
-                    CREATE TABLE IF NOT EXISTS proposed_tasks (
-                        id TEXT PRIMARY KEY,
-                        source_id TEXT NOT NULL,
-                        extraction_key TEXT NOT NULL,
-                        content TEXT NOT NULL,
-                        description TEXT NOT NULL,
-                        due_date TEXT,
-                        priority INTEGER NOT NULL
-                            CHECK (priority BETWEEN 1 AND 4),
-                        status TEXT NOT NULL DEFAULT 'pending'
-                            CHECK (status IN ('pending', 'created')),
-                        todoist_id TEXT,
-                        created_at TEXT NOT NULL,
-
-                        FOREIGN KEY (source_id)
-                            REFERENCES materials(id),
-
-                        UNIQUE (source_id, extraction_key)
+                    INSERT INTO proposed_tasks_new (
+                        id, source_id, extraction_key, content,
+                        description, due_date, priority, status,
+                        todoist_id, created_at
                     )
+                    SELECT
+                        id, source_id, extraction_key, content,
+                        description, due_date, priority, status,
+                        todoist_id, created_at
+                    FROM proposed_tasks
                 """)
+
+                connection.execute("DROP TABLE proposed_tasks")
+                connection.execute("""
+                    ALTER TABLE proposed_tasks_new
+                    RENAME TO proposed_tasks
+                """)
+
+                if connection.execute(
+                    "PRAGMA foreign_key_check(proposed_tasks)"
+                ).fetchall():
+                    raise RuntimeError(
+                        "Нарушена целостность предлагаемых задач"
+                    )
 
     def add_tasks(
         self,
@@ -261,6 +316,33 @@ class ProposedTaskStore:
                         todoist_id,
                         task_id,
                     ),
+                )
+
+                updated = cursor.rowcount == 1
+
+        if not updated:
+            return None
+
+        return self.get_task(task_id)
+
+    def mark_rejected(
+        self,
+        task_id: str,
+    ) -> dict | None:
+        """Отклонение задачи, ожидающей подтверждения."""
+
+        with closing(self._connect()) as connection:
+
+            with connection:
+
+                cursor = connection.execute(
+                    """
+                    UPDATE proposed_tasks
+                    SET status = 'rejected'
+                    WHERE id = ?
+                        AND status = 'pending'
+                    """,
+                    (task_id,),
                 )
 
                 updated = cursor.rowcount == 1

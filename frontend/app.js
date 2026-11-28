@@ -18,6 +18,12 @@ class TodoistApp {
         this.materialRequests = {document: 0, meeting: 0};
         this.proposedRequestId = 0;
         this.proposedLoaded = false;
+        this.telegramGroups = [];
+        this.telegramRequestId = 0;
+        this.telegramLoading = false;
+        this.telegramTimer = null;
+        this.telegramSnapshot = null;
+        this.activeView = "tasks";
 
         this.priorityLabels = {
             1: "P4 · Обычный",
@@ -46,6 +52,10 @@ class TodoistApp {
             mcpUrl: document.getElementById("mcp-url"),
             mcpToken: document.getElementById("mcp-token"),
             todoistToken: document.getElementById("todoist-token"),
+            telegramToken: document.getElementById("telegram-token"),
+            telegramGroup: document.getElementById("telegram-group"),
+            telegramChat: document.getElementById("telegram-chat"),
+            telegramRefresh: document.getElementById("refresh-telegram"),
             saveSettings: document.querySelector(
                 "#settings-form button[type='submit']"
             )
@@ -53,7 +63,7 @@ class TodoistApp {
 
         this.greeting = (
             "Здравствуйте! Я помогу вам управлять задачами в Todoist, " +
-            "работать с документами и анализировать совещания. " +
+            "работать с документами, совещаниями и Telegram. " +
             "Чем могу помочь?"
         );
     }
@@ -62,6 +72,7 @@ class TodoistApp {
 
         this.bindEvents();
         this.bindKnowledgeEvents();
+        this.bindTelegramEvents();
         this.resetLocalChat();
         this.updateControls();
 
@@ -203,7 +214,15 @@ class TodoistApp {
         );
     }
 
-    showView(viewName) {
+    showView(viewName, refreshProposed = true) {
+
+        this.activeView = viewName;
+        if (this.telegramTimer !== null) {
+            clearInterval(this.telegramTimer);
+            this.telegramTimer = null;
+        }
+        ++this.telegramRequestId;
+        this.telegramLoading = false;
 
         document.querySelectorAll(".view")
             .forEach(view => {
@@ -229,11 +248,20 @@ class TodoistApp {
 
         if (viewName === "tasks") {
             this.scrollChat();
+        } else if (viewName === "telegram") {
+            this.telegramSnapshot = null;
+            void this.loadTelegram();
+            this.telegramTimer = setInterval(() => {
+                if (!document.hidden && !this.telegramLoading) {
+                    void this.loadTelegram();
+                }
+            }, 5000);
         } else if (viewName === "documents") {
             void this.loadMaterials("document");
         } else if (viewName === "meetings") {
             void this.loadMaterials("meeting");
-        } else if (viewName === "proposed-tasks" && !this.proposedLoaded) {
+        } else if (viewName === "proposed-tasks" && refreshProposed &&
+            (!this.isProcessing || !this.proposedLoaded)) {
             void this.loadProposedTasks();
         }
     }
@@ -265,6 +293,8 @@ class TodoistApp {
         this.elements.todoistToken.disabled =
             settingsDisabled;
 
+        this.elements.telegramToken.disabled = settingsDisabled;
+        this.elements.telegramChat.disabled = busy || !this.elements.telegramGroup.value;
         this.elements.saveSettings.disabled =
             settingsDisabled;
 
@@ -578,6 +608,12 @@ class TodoistApp {
             settings.todoist_token_configured
                 ? "Токен настроен. Введите новый для замены"
                 : "Введите Todoist API Token";
+
+        this.elements.telegramToken.value = "";
+        this.elements.telegramToken.placeholder =
+            settings.telegram_token_configured
+                ? "Токен настроен. Введите новый для замены"
+                : "Введите Telegram Bot Token";
     }
 
     showSettingsStatus(message, type = "info") {
@@ -617,13 +653,16 @@ class TodoistApp {
                 this.elements.mcpToken.value.trim(),
 
             todoist_api_token:
-                this.elements.todoistToken.value.trim()
+                this.elements.todoistToken.value.trim(),
+
+            telegram_bot_token:
+                this.elements.telegramToken.value.trim()
         };
 
         this.setProcessing(true, "settings");
 
         this.showSettingsStatus(
-            "Проверяем подключения к MCP и Todoist..."
+            "Проверяем подключения к MCP, Todoist и Telegram..."
         );
 
         try {
@@ -645,6 +684,12 @@ class TodoistApp {
             const connections = data.connections || {};
             const mcp = connections.mcp || {};
             const todoist = connections.todoist || {};
+            const telegram = connections.telegram || {};
+            const telegramStatus = telegram.configured
+                ? `Telegram: подключён${telegram.username ? " · @" + telegram.username : ""}.` +
+                  (telegram.can_read_all_group_messages === false
+                      ? " Внимание: бот не получает все сообщения группы." : "")
+                : "Telegram: не настроен.";
 
             this.showSettingsStatus(
                 data.message + "\n\n" +
@@ -653,7 +698,7 @@ class TodoistApp {
                 }.\n` +
                 `Todoist: подключён. Активных задач: ${
                     todoist.active_tasks ?? "—"
-                }.`,
+                }.\n` + telegramStatus,
                 "success"
             );
 
@@ -711,6 +756,7 @@ class TodoistApp {
             this.elements.mcpToken.value = "";
 
             this.elements.todoistToken.value = "";
+            this.elements.telegramToken.value = "";
 
             this.setProcessing(false);
         }
@@ -1366,7 +1412,7 @@ class TodoistApp {
             this.showSectionStatus(statusId, message, "success");
             this.addNotification("Анализ материала", message, "success");
             await this.loadProposedTasks();
-            this.showView("proposed-tasks");
+            this.showView("proposed-tasks", false);
         } catch (error) {
             this.showSectionStatus(statusId, error.message, "error");
         } finally {
@@ -1398,31 +1444,46 @@ class TodoistApp {
     renderProposedTasks(tasks) {
         const container = document.getElementById("proposed-tasks-list");
         container.replaceChildren();
-        const pending = tasks.filter(task => task.status === "pending").length;
-        document.getElementById("proposed-tasks-count").textContent =
-            `Ожидают подтверждения: ${pending} · Отправлено: ${tasks.length - pending}`;
         if (!tasks.length) {
             container.appendChild(this.createElement("div", "empty-state", "Пока нет предлагаемых задач"));
         }
         for (const task of tasks) container.appendChild(this.createProposedTaskCard(task));
+        this.updateProposedTasksCount();
         this.updateControls();
+    }
+
+    updateProposedTasksCount() {
+        const list = document.getElementById("proposed-tasks-list");
+        const pending = list.querySelectorAll(".proposed-task-card.pending").length;
+        const created = list.querySelectorAll(".proposed-task-card.created").length;
+        const rejected = list.querySelectorAll(".proposed-task-card.rejected").length;
+        document.getElementById("proposed-tasks-count").textContent =
+            `Ожидают подтверждения: ${pending} · Отправлено: ${created} · Отклонено: ${rejected}`;
     }
 
     createProposedTaskCard(task) {
         const card = this.createElement("article", `proposed-task-card priority-${task.priority}`);
+        const pending = task.status === "pending";
         const created = task.status === "created";
-        if (created) card.classList.add("created");
+        const rejected = task.status === "rejected";
+        card.classList.add(pending ? "pending" : created ? "created" : rejected ? "rejected" : "unknown-status");
         card.appendChild(this.createElement("h3", "proposed-task-title", task.content));
-        card.appendChild(this.createElement("div", "proposed-task-source",
-            `${task.source_kind === "meeting" ? "Совещание" : "Документ"}: ${task.source_title}`));
-        if (created) {
+        const sourceLabels = {document: "Документ", meeting: "Совещание", telegram: "Telegram"};
+        const sourceLabel = sourceLabels[task.source_kind] || "Источник";
+        const sourceTitle = String(task.source_title || "");
+        const sourceText = task.source_kind === "telegram" && sourceTitle.startsWith("Telegram:")
+            ? sourceTitle : `${sourceLabel}: ${sourceTitle}`;
+        card.appendChild(this.createElement("div", "proposed-task-source", sourceText));
+        if (!pending) {
             if (task.description) card.appendChild(this.createElement("div", "task-description", task.description));
             card.appendChild(this.createElement("div", "task-date",
                 task.due_date ? `Срок: ${this.formatDate(task.due_date)}` : "Срок не установлен"));
             card.appendChild(this.createElement("span", `priority-badge priority-${task.priority}`,
                 this.priorityLabels[task.priority]));
-            card.appendChild(this.createElement("div", "proposed-task-status created",
-                "Отправлено в Todoist · сохранённая копия при отправке"));
+            card.appendChild(this.createElement("div",
+                `proposed-task-status${created ? " created" : rejected ? " rejected" : ""}`,
+                created ? "Отправлено в Todoist · сохранённая копия при отправке"
+                    : rejected ? "Отклонена · не отправлена в Todoist" : "Неизвестный статус"));
             return card;
         }
         const form = this.createElement("form", "proposed-task-form");
@@ -1492,11 +1553,7 @@ class TodoistApp {
                     this.addNotification("Задача отправлена в Todoist", result.task.content, "success");
                     // Обновляем только эту карточку: другие формы могут содержать несохранённые изменения.
                     card.replaceWith(this.createProposedTaskCard(result.task));
-                    const list = document.getElementById("proposed-tasks-list");
-                    const count = list.querySelectorAll(".proposed-task-card").length;
-                    const sent = list.querySelectorAll(".proposed-task-card.created").length;
-                    document.getElementById("proposed-tasks-count").textContent =
-                        `Ожидают подтверждения: ${count - sent} · Отправлено: ${sent}`;
+                    this.updateProposedTasksCount();
                     await this.loadTasks();
                 } else {
                     status.textContent = "Изменения сохранены";
@@ -1516,6 +1573,122 @@ class TodoistApp {
         });
         send.addEventListener("click", () => void submit(true));
         return card;
+    }
+
+    // ==========================================
+    // Telegram: группы и переписка
+    // ==========================================
+
+    bindTelegramEvents() {
+        this.elements.telegramRefresh.addEventListener("click", () => {
+            void this.loadTelegram();
+        });
+        this.elements.telegramGroup.addEventListener("change", () => {
+            this.telegramSnapshot = null;
+            document.getElementById("telegram-messages").replaceChildren();
+            document.getElementById("telegram-messages-count").textContent = "";
+            this.updateControls();
+            void this.loadTelegram();
+        });
+        this.elements.telegramChat.addEventListener("click", () => {
+            if (this.isProcessing) return;
+            const group = this.telegramGroups.find(item =>
+                String(item.chat_id) === this.elements.telegramGroup.value);
+            if (!group) return;
+            this.showView("tasks");
+            if (!this.elements.messageInput.value.trim()) {
+                this.elements.messageInput.value =
+                    `Отправь в группу Telegram «${group.chat_title}» (chat_id: ${group.chat_id}) сообщение: `;
+            }
+            this.elements.messageInput.focus();
+        });
+    }
+
+    async loadTelegram() {
+        const requestId = ++this.telegramRequestId;
+        this.telegramLoading = true;
+        const select = this.elements.telegramGroup;
+        const info = document.getElementById("telegram-group-info");
+        const count = document.getElementById("telegram-messages-count");
+        const container = document.getElementById("telegram-messages");
+        const isCurrent = () => requestId === this.telegramRequestId && this.activeView === "telegram";
+        try {
+            const data = await this.request("/api/telegram/groups");
+            if (!isCurrent()) return;
+            const groups = data.groups || [];
+            const previous = select.value;
+            const group = groups.find(item => String(item.chat_id) === previous) || groups[0];
+            const selected = group ? String(group.chat_id) : "";
+            const optionsChanged = JSON.stringify(this.telegramGroups.map(item => [item.chat_id, item.chat_title])) !==
+                JSON.stringify(groups.map(item => [item.chat_id, item.chat_title]));
+            if (optionsChanged || !select.options.length || (!groups.length && select.options[0].value)) {
+                select.replaceChildren();
+                if (!groups.length) {
+                    const option = this.createElement("option", "", "Нет сохранённых групп");
+                    option.value = "";
+                    select.appendChild(option);
+                }
+                for (const item of groups) {
+                    const option = this.createElement("option", "", item.chat_title);
+                    option.value = String(item.chat_id);
+                    select.appendChild(option);
+                }
+            }
+            this.telegramGroups = groups;
+            select.value = selected;
+            select.disabled = !groups.length;
+            this.updateControls();
+            if (!group) {
+                info.textContent = "";
+                count.textContent = "";
+                this.telegramSnapshot = null;
+                container.replaceChildren(this.createElement("div", "empty-state",
+                    "Пока нет сохранённых сообщений групп Telegram"));
+                this.showSectionStatus("telegram-status", "");
+                return;
+            }
+            info.textContent = `Сохранено сообщений: ${group.message_count}`;
+            if (previous !== selected) {
+                this.telegramSnapshot = null;
+                count.textContent = "";
+                container.replaceChildren();
+            }
+            const result = await this.request(`/api/telegram/groups/${encodeURIComponent(selected)}/messages?limit=50`);
+            if (!isCurrent() || select.value !== selected) return;
+            const messages = result.messages || [];
+            const botId = result.bot_id == null ? null : String(result.bot_id);
+            const snapshot = JSON.stringify([selected, botId, messages]);
+            if (snapshot !== this.telegramSnapshot) {
+                const previousScroll = container.scrollTop;
+                const followLatest = this.telegramSnapshot === null ||
+                    container.scrollHeight - container.clientHeight - previousScroll <= 48;
+                container.replaceChildren();
+                for (const message of messages) {
+                    const card = this.createElement("article", "material-card telegram-message");
+                    if (botId !== null && String(message.user_id) === botId) {
+                        card.classList.add("telegram-bot");
+                    }
+                    card.appendChild(this.createElement("h3", "material-title", message.user_name || "Неизвестный автор"));
+                    const sent = new Date(message.sent_at);
+                    card.appendChild(this.createElement("div", "material-meta",
+                        Number.isNaN(sent.getTime()) ? String(message.sent_at || "") : sent.toLocaleString("ru-RU")));
+                    const text = this.createElement("div", "task-description", message.text || "");
+                    text.style.whiteSpace = "pre-wrap";
+                    text.style.overflowWrap = "anywhere";
+                    card.appendChild(text);
+                    container.appendChild(card);
+                }
+                if (!messages.length) container.appendChild(this.createElement("div", "empty-state", "Нет сообщений"));
+                this.telegramSnapshot = snapshot;
+                container.scrollTop = followLatest ? container.scrollHeight : previousScroll;
+            }
+            count.textContent = `Показано последних сообщений: ${messages.length} из ${group.message_count}`;
+            this.showSectionStatus("telegram-status", "");
+        } catch (error) {
+            if (isCurrent()) this.showSectionStatus("telegram-status", error.message, "error");
+        } finally {
+            if (isCurrent()) this.telegramLoading = false;
+        }
     }
 
     // ==========================================

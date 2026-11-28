@@ -1,4 +1,5 @@
 
+
 import json
 
 from pathlib import Path
@@ -18,9 +19,12 @@ from src.providers.university_model_provider import (
 
 from src.services.todoist_client import TodoistClient
 from src.services.knowledge_base import KnowledgeBase
+from src.services.telegram_store import TelegramStore
+from src.services.telegram_bot_service import TelegramBotService
 
 from src.todoist_assistant import TodoistAssistant
 from src.knowledge_assistant import KnowledgeAssistant
+from src.telegram_assistant import TelegramAssistant
 
 
 class SupervisorAssistant:
@@ -40,6 +44,8 @@ class SupervisorAssistant:
         model_provider: UniversityModelProvider,
         todoist_client: TodoistClient,
         knowledge_base: KnowledgeBase,
+        telegram_store: TelegramStore | None = None,
+        bot_service: TelegramBotService | None = None,
     ):
 
         self._prompt = self.PROMPT_PATH.read_text(
@@ -56,6 +62,31 @@ class SupervisorAssistant:
             knowledge_base=knowledge_base,
         )
 
+        handoffs = [
+            self._todoist._agent,
+            self._knowledge._agent,
+        ]
+
+        self._telegram = None
+
+        if telegram_store is not None and bot_service is not None:
+
+            self._telegram = TelegramAssistant(
+                model_provider=model_provider,
+                telegram_store=telegram_store,
+                bot_service=bot_service,
+            )
+
+            handoffs.append(self._telegram.agent)
+
+        else:
+
+            self._prompt += (
+                "\n\nTelegram пока не подключён. "
+                "Не утверждай, что можешь читать "
+                "или отправлять сообщения Telegram."
+            )
+
         self._session = SQLiteSession(
             session_id=str(uuid4())
         )
@@ -71,10 +102,7 @@ class SupervisorAssistant:
 
             model=model_provider.get_model(),
 
-            handoffs=[
-                self._todoist._agent,
-                self._knowledge._agent,
-            ],
+            handoffs=handoffs,
 
             model_settings=ModelSettings(
                 max_tokens=512,
@@ -149,3 +177,4 @@ class SupervisorAssistant:
         )
 
         return result
+

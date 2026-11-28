@@ -39,24 +39,82 @@ class KnowledgeBase:
 
         return connection
 
+    @staticmethod
+    def _create_materials_table(
+        connection: sqlite3.Connection,
+        table_name: str,
+    ) -> None:
+        # Имена таблиц задаются только внутри класса.
+        if table_name not in ("materials", "materials_new"):
+            raise ValueError("Недопустимое имя таблицы")
+
+        connection.execute(f"""
+            CREATE TABLE {table_name} (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                kind TEXT NOT NULL
+                    CHECK (kind IN ('document', 'meeting', 'telegram')),
+                content TEXT NOT NULL,
+                filename TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
+
     def _initialize(self) -> None:
-        """Создание таблицы материалов."""
+        """Создание таблицы или миграция существующей базы."""
 
         with closing(self._connect()) as connection:
 
+            # Не допускаем каскадного удаления связанных задач
+            # при замене таблицы materials. Настройка действует
+            # только на это соединение.
+            connection.execute("PRAGMA foreign_keys = OFF")
+
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
+
+                row = connection.execute("""
+                    SELECT sql FROM sqlite_master
+                    WHERE type = 'table' AND name = 'materials'
+                """).fetchone()
+
+                if row is None:
+                    self._create_materials_table(
+                        connection, "materials"
+                    )
+                    return
+
+                if "'telegram'" in row["sql"]:
+                    return
+
+                self._create_materials_table(
+                    connection, "materials_new"
+                )
 
                 connection.execute("""
-                    CREATE TABLE IF NOT EXISTS materials (
-                        id TEXT PRIMARY KEY,
-                        title TEXT NOT NULL,
-                        kind TEXT NOT NULL
-                            CHECK (kind IN ('document', 'meeting')),
-                        content TEXT NOT NULL,
-                        filename TEXT,
-                        created_at TEXT NOT NULL
+                    INSERT INTO materials_new (
+                        id, title, kind, content, filename, created_at
                     )
+                    SELECT
+                        id, title, kind, content, filename, created_at
+                    FROM materials
                 """)
+
+                connection.execute("DROP TABLE materials")
+                connection.execute(
+                    "ALTER TABLE materials_new RENAME TO materials"
+                )
+
+                # При нарушении ссылочной целостности вся
+                # транзакция откатывается, включая замену таблицы.
+                if connection.execute(
+                    "PRAGMA foreign_key_check"
+                ).fetchone() is not None:
+                    raise RuntimeError(
+                        "Нарушена ссылочная целостность базы знаний"
+                    )
+
+            print("[KNOWLEDGE] Добавлен тип материалов telegram")
 
     def add_material(
         self,
@@ -64,8 +122,10 @@ class KnowledgeBase:
         content: str,
         kind: str = "document",
         filename: str | None = None,
+        *,
+        material_id: str | None = None,
     ) -> dict:
-        """Сохранение документа или транскрипции."""
+        """Сохранение материала; заданный ID позволяет избежать дублей."""
 
         title = title.strip()
         content = content.strip()
@@ -76,11 +136,11 @@ class KnowledgeBase:
         if not content:
             raise ValueError("Материал не содержит текста")
 
-        if kind not in ("document", "meeting"):
+        if kind not in ("document", "meeting", "telegram"):
             raise ValueError("Неизвестный тип материала")
 
         material = {
-            "id": str(uuid4()),
+            "id": material_id if material_id is not None else str(uuid4()),
             "title": title,
             "kind": kind,
             "content": content,
@@ -112,11 +172,24 @@ class KnowledgeBase:
                         :filename,
                         :created_at
                     )
+                    ON CONFLICT(id) DO NOTHING
                     """,
                     material,
                 )
 
-        return material
+                row = connection.execute(
+                    "SELECT * FROM materials WHERE id = ?",
+                    (material["id"],),
+                ).fetchone()
+
+                saved = dict(row)
+
+                if saved["kind"] != kind:
+                    raise ValueError(
+                        "Идентификатор уже используется другим типом материала"
+                    )
+
+        return saved
 
     def list_materials(
         self,
